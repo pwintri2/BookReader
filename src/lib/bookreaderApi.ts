@@ -178,6 +178,7 @@ export type ExternalStoryCommand = {
   characters: string;
   plot: string;
   mainEvent: string;
+  userHints?: string;
   pages: number;
   wordsPerPage?: number;
   genre?: string;
@@ -187,6 +188,11 @@ export type ExternalStoryCommand = {
   provider?: AiProvider;
   model?: string;
   autoGenerate?: boolean;
+  libraryIntent?: "none" | "reference" | "sequel";
+  libraryQuery?: string;
+  referenceStoryIds?: string[];
+  sequelStoryId?: string;
+  libraryContextSummary?: string;
 };
 
 export type ExternalStoryCommandResponse = {
@@ -556,6 +562,24 @@ export function mediaUrl(apiBase: string, path: string): string {
 
 export async function getHealth(apiBase: string): Promise<ApiHealth> {
   return requestJson<ApiHealth>(apiBase, "/api/health");
+}
+
+export interface ComicHandoffResponse {
+  ok: boolean;
+  url: string;
+  dreamweaverStarted: boolean;
+  wordCount: number;
+  wordLimit: number;
+}
+
+export async function sendComicHandoff(
+  apiBase: string,
+  payload: { title: string; story: string; autoStart?: boolean },
+): Promise<ComicHandoffResponse> {
+  return requestJson<ComicHandoffResponse>(apiBase, "/api/comic/handoff", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function getModelCatalog(apiBase: string): Promise<ModelCatalogResponse> {

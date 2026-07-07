@@ -25,6 +25,9 @@ const PIPER_MODEL = process.env.BOOKREADER_PIPER_MODEL || "";
 const MAX_TTS_CHARS = Number(process.env.BOOKREADER_TTS_MAX_CHARS || 24000);
 const COMFY_URL = normalizeBaseUrl(process.env.BOOKREADER_COMFY_URL || "http://127.0.0.1:8188");
 const COMFY_WORKFLOW = process.env.BOOKREADER_COMFY_WORKFLOW || join(PROJECT_ROOT, "server/comfy/bookreader-workflow-api.json");
+const DREAMWEAVER_URL = normalizeBaseUrl(process.env.BOOKREADER_DREAMWEAVER_URL || "http://127.0.0.1:8791");
+const DREAMWEAVER_DIR = resolve(process.env.BOOKREADER_DREAMWEAVER_DIR || join(homedir(), "DreamweaverComfy"));
+const DREAMWEAVER_START_TIMEOUT_MS = Number(process.env.BOOKREADER_DREAMWEAVER_START_TIMEOUT_MS || 25000);
 const OLLAMA_URL = normalizeBaseUrl(process.env.BOOKREADER_OLLAMA_URL || "http://127.0.0.1:11434");
 const CONTEXT_MODEL = process.env.BOOKREADER_CONTEXT_MODEL || "deepseek-r1:1.5b";
 const DEEP_CONTEXT_MODEL = process.env.BOOKREADER_DEEP_CONTEXT_MODEL || "deepseek-r1:7b";
@@ -341,6 +344,11 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/api/comic/handoff") {
+      await handleComicHandoff(req, res);
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/api/projects/list") {
       await handleProjectList(res);
       return;
@@ -503,6 +511,11 @@ function healthPayload() {
       url: COMFY_URL,
       workflowConfigured: Boolean(COMFY_WORKFLOW && existsSync(COMFY_WORKFLOW)),
     },
+    dreamweaver: {
+      url: DREAMWEAVER_URL,
+      dir: DREAMWEAVER_DIR,
+      available: existsSync(join(DREAMWEAVER_DIR, "server.py")),
+    },
     context: {
       provider: "ollama",
       url: OLLAMA_URL,
@@ -557,6 +570,83 @@ function healthPayload() {
   };
 }
 
+async function dreamweaverHealthy() {
+  try {
+    const response = await fetch(`${DREAMWEAVER_URL}/api/health`, { signal: AbortSignal.timeout(1500) });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureDreamweaverRunning() {
+  if (await dreamweaverHealthy()) {
+    return { started: false };
+  }
+  const serverScript = join(DREAMWEAVER_DIR, "server.py");
+  if (!existsSync(serverScript)) {
+    throw new Error(
+      `DreamweaverComfy is niet bereikbaar op ${DREAMWEAVER_URL} en ${serverScript} bestaat niet. ` +
+      "Stel BOOKREADER_DREAMWEAVER_DIR in of start DreamweaverComfy handmatig.",
+    );
+  }
+  const port = String(new URL(DREAMWEAVER_URL).port || "8791");
+  const child = spawn(PYTHON_BIN, [serverScript, "--host", "127.0.0.1", "--port", port], {
+    cwd: DREAMWEAVER_DIR,
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+  const deadline = Date.now() + DREAMWEAVER_START_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await new Promise((resolvePause) => setTimeout(resolvePause, 700));
+    if (await dreamweaverHealthy()) {
+      return { started: true };
+    }
+  }
+  throw new Error("DreamweaverComfy kon niet worden gestart binnen de wachttijd.");
+}
+
+async function handleComicHandoff(req, res) {
+  const body = await readJson(req);
+  const story = String(body.story || "").trim();
+  const title = String(body.title || "").slice(0, 200);
+  if (!story) {
+    await sendJson(res, 400, { ok: false, error: "Geen verhaaltekst om door te sturen." });
+    return;
+  }
+  const { started } = await ensureDreamweaverRunning();
+  const handoffResponse = await fetch(`${DREAMWEAVER_URL}/api/handoff/story`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title,
+      story,
+      source: "bookreader",
+      autoStart: body.autoStart !== false,
+    }),
+  });
+  const handoff = await handoffResponse.json().catch(() => ({}));
+  if (!handoffResponse.ok) {
+    throw new Error(handoff.error || `DreamweaverComfy handoff mislukte (HTTP ${handoffResponse.status}).`);
+  }
+  const targetUrl = `${DREAMWEAVER_URL}${handoff.url || `/?handoff=${handoff.handoffId}`}`;
+  if (body.openBrowser !== false) {
+    try {
+      spawn("xdg-open", [targetUrl], { detached: true, stdio: "ignore" }).unref();
+    } catch {
+      // Geen desktopomgeving; de frontend toont de URL in de melding.
+    }
+  }
+  await sendJson(res, 200, {
+    ok: true,
+    url: targetUrl,
+    dreamweaverStarted: started,
+    wordCount: Number(handoff.wordCount || 0),
+    wordLimit: Number(handoff.wordLimit || 50000),
+  });
+}
+
 async function handleExternalStoryCommand(req, res) {
   const body = await readJson(req);
   const command = normalizeExternalStoryCommand(body);
@@ -587,6 +677,7 @@ function normalizeExternalStoryCommand(body) {
   const characters = normalizeText(body.characters || "").slice(0, 3000);
   const plot = normalizeText(body.plot || "").slice(0, 6000);
   const mainEvent = normalizeText(body.mainEvent || "").slice(0, 3000);
+  const libraryIntent = normalizeExternalLibraryIntent(body.libraryIntent);
   if (!characters || !plot || !mainEvent) {
     throw new Error("Alice-command mist characters, plot of mainEvent.");
   }
@@ -599,6 +690,7 @@ function normalizeExternalStoryCommand(body) {
     characters,
     plot,
     mainEvent,
+    userHints: normalizeText(body.userHints || "").slice(0, 2000),
     pages: clampNumber(Number(body.pages || 6), 2, 24),
     wordsPerPage: clampNumber(Number(body.wordsPerPage || 550), 180, 1000),
     genre: String(body.genre || "verhalende fictie").slice(0, 160),
@@ -608,7 +700,19 @@ function normalizeExternalStoryCommand(body) {
     provider: normalizeAiProvider(body.provider || "deepseek"),
     model: String(body.model || "").slice(0, 160),
     autoGenerate: body.autoGenerate !== false,
+    libraryIntent,
+    libraryQuery: normalizeText(body.libraryQuery || "").slice(0, 600),
+    referenceStoryIds: normalizeStringArray(body.referenceStoryIds).slice(0, 5),
+    sequelStoryId: String(body.sequelStoryId || "").slice(0, 160),
+    libraryContextSummary: normalizeText(body.libraryContextSummary || "").slice(0, 1000),
   };
+}
+
+function normalizeExternalLibraryIntent(value) {
+  const intent = String(value || "").trim().toLowerCase();
+  if (intent === "reference" || intent === "references") return "reference";
+  if (intent === "sequel" || intent === "vervolg") return "sequel";
+  return "none";
 }
 
 async function modelCatalogPayload() {

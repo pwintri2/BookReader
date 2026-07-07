@@ -31,6 +31,10 @@ De huidige architectuur bestaat uit:
 - Maakt hoofdstukillustraties, boekcovers en karakterportretten met ComfyUI of Grok Imagine.
 - Kan bij de Boek-maker automatisch per hoofdstuk Grok Imagine-illustraties aanvragen.
 - Maakt filmplannen met scènes, continuïteitsbijbel, videoprompts en audioprompts.
+- Knop **Maak stripverhaal** in de lezer: opent DreamweaverComfy (en start de server
+  automatisch indien nodig; map instelbaar via `BOOKREADER_DREAMWEAVER_DIR`, standaard
+  `~/DreamweaverComfy`, URL via `BOOKREADER_DREAMWEAVER_URL`), stuurt het openstaande
+  verhaal door en start daar direct de stripproductie.
 - Slaat tekst, promptmetadata, contextanalyse, filmplan en beeldmetadata op in projecten.
 
 ## Quick Start

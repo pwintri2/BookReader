@@ -9,6 +9,7 @@ import {
   FileText,
   FolderOpen,
   Image,
+  LayoutGrid,
   ListTree,
   Loader2,
   Pause,
@@ -66,6 +67,7 @@ import {
   saveLibraryProject,
   saveModelsLabApiKey,
   saveXaiApiKey,
+  sendComicHandoff,
   synthesizeSpeech,
 } from "./lib/bookreaderApi";
 import {
@@ -101,6 +103,21 @@ type ReferenceStoryProject = {
   title: string;
   rawText: string;
 };
+type StoryReferencePayload = {
+  title: string;
+  text: string;
+};
+type StorySequelPayload = {
+  id?: string;
+  title: string;
+  text: string;
+  categoryIds?: string[];
+};
+type ResolvedExternalStoryContext = {
+  referencePayload?: StoryReferencePayload;
+  sequelPayload?: StorySequelPayload;
+  notice: string;
+};
 type StoryCreateOptions = {
   prompt: string;
   meta: StoryPromptMeta;
@@ -114,6 +131,8 @@ type StoryCreateOptions = {
   model?: string;
   narrativePreset: StoryNarrativePreset;
   sourceLabel?: string;
+  referencePayload?: StoryReferencePayload;
+  sequelPayload?: StorySequelPayload;
 };
 type SavedStoryEntry = {
   id: string;
@@ -279,6 +298,7 @@ export function App() {
   const [contextAnalysis, setContextAnalysis] = useState<ContextAnalysis | null>(null);
   const [contextBusy, setContextBusy] = useState(false);
   const [contextStatus, setContextStatus] = useState("nog niet geanalyseerd");
+  const [comicHandoffBusy, setComicHandoffBusy] = useState(false);
   const initialStoryPromptMeta = useMemo(() => {
     const characters = "Luna / 17 / girl";
     const plot = "Luna finds a silver door under an old bridge. The door only opens in moonlight and leads to a hidden place connected to her family history.";
@@ -777,7 +797,10 @@ export function App() {
     setStoryBusy(true);
     const providerLabel = aiProviderLabel(options.provider);
     const presetLabel = options.narrativePreset === "rich_intro" ? " met veel detail en lange intro" : "";
-    const sequelLabel = sequelSourceText ? ` als vervolg op ${sequelSourceTitle || "het gekozen verhaal"}` : "";
+    const activeSequelTitle = options.sequelPayload?.title || sequelSourceTitle;
+    const activeSequelText = options.sequelPayload?.text || sequelSourceText;
+    const activeSequelCategoryIds = options.sequelPayload?.categoryIds || sequelSourceCategoryIds;
+    const sequelLabel = activeSequelText ? ` als vervolg op ${activeSequelTitle || "het gekozen verhaal"}` : "";
     const modelLabel = options.model || activeModelLabel;
     const sourceLabel = options.sourceLabel ? `${options.sourceLabel}: ` : "";
     setStoryStatus(
@@ -787,7 +810,7 @@ export function App() {
     );
     setNotice("");
     try {
-      const references = combinedReferencePayload();
+      const references = options.referencePayload || combinedReferencePayload();
       const response = await generateStory(apiBase, {
         prompt: cleanPrompt,
         pages: options.pages,
@@ -802,8 +825,8 @@ export function App() {
         narrativePreset: options.narrativePreset,
         referenceTitle: references.title,
         referenceText: references.text,
-        sequelOfTitle: sequelSourceTitle,
-        sequelOfText: sequelSourceText,
+        sequelOfTitle: activeSequelTitle,
+        sequelOfText: activeSequelText,
       });
       processText(response.title, response.story);
       const savedAt = new Date().toISOString();
@@ -822,7 +845,7 @@ export function App() {
       saveStoryToLibrary(generatedProject);
       let libraryNote = "";
       try {
-        const inheritedCategoryIds = sequelSourceCategoryIds.length ? sequelSourceCategoryIds : selectedCategoryId ? [selectedCategoryId] : [];
+        const inheritedCategoryIds = activeSequelCategoryIds.length ? activeSequelCategoryIds : selectedCategoryId ? [selectedCategoryId] : [];
         const saved = await saveLibraryProject(apiBase, generatedProject, inheritedCategoryIds);
         setCurrentLibraryProjectId(saved.project.id);
         await refreshLibrary(false);
@@ -841,6 +864,113 @@ export function App() {
       setNotice(message);
     } finally {
       setStoryBusy(false);
+    }
+  }
+
+  async function resolveExternalStoryContext(command: ExternalStoryCommand): Promise<ResolvedExternalStoryContext> {
+    const requestedReferenceIds = uniqueStrings(command.referenceStoryIds || []);
+    const requestedSequelId = (command.sequelStoryId || "").trim();
+    const wantsLibrary =
+      command.libraryIntent === "reference" ||
+      command.libraryIntent === "sequel" ||
+      requestedReferenceIds.length > 0 ||
+      Boolean(requestedSequelId);
+    if (!wantsLibrary) return { notice: "" };
+
+    setNotice("Alice bladert door de BookReader-bibliotheek...");
+
+    let latestStories = libraryStories;
+    try {
+      const response = await listLibraryProjects(apiBase);
+      latestStories = response.projects || [];
+      setLibraryStories(latestStories);
+      setLibraryStatus(`${latestStories.length} SQL-verhalen geladen`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "SQL-bibliotheek niet bereikbaar";
+      return { notice: `Bibliotheekcontext kon niet worden geladen: ${message}.` };
+    }
+
+    const query = [command.libraryQuery, command.userHints, command.plot, command.mainEvent].filter(Boolean).join(" ");
+    const rankedStories = chooseExternalLibraryStories(latestStories, query, 5);
+    const sequelId =
+      requestedSequelId ||
+      (command.libraryIntent === "sequel" ? rankedStories[0]?.id || "" : "");
+    const referenceIds = requestedReferenceIds.length
+      ? requestedReferenceIds.filter((id) => id !== sequelId)
+      : command.libraryIntent === "reference"
+        ? rankedStories.map((story) => story.id).filter((id) => id !== sequelId).slice(0, 3)
+        : command.libraryIntent === "sequel"
+          ? rankedStories.map((story) => story.id).filter((id) => id !== sequelId).slice(0, 2)
+          : [];
+
+    const referenceProjects: Record<string, ReferenceStoryProject> = {};
+    const referenceBlocks: ReferenceStoryProject[] = [];
+    for (const id of referenceIds) {
+      const project = await openExternalLibraryProject(id);
+      if (!project) continue;
+      referenceProjects[id] = project;
+      referenceBlocks.push(project);
+    }
+
+    let sequelPayload: StorySequelPayload | undefined;
+    if (sequelId) {
+      const project = await openExternalLibraryProject(sequelId);
+      const summary = latestStories.find((entry) => entry.id === sequelId);
+      if (project) {
+        sequelPayload = {
+          id: sequelId,
+          title: project.title,
+          text: project.rawText,
+          categoryIds: summary?.categoryIds || [],
+        };
+      }
+    }
+
+    if (referenceBlocks.length) {
+      setReferenceStoryProjects(referenceProjects);
+      setReferenceStoryIds(Object.keys(referenceProjects));
+      setReferenceStatus(`${referenceBlocks.length} referentieverhaal/verhalen geladen door Alice`);
+    }
+
+    if (sequelPayload) {
+      setSequelSourceId(sequelPayload.id || "");
+      setSequelSourceTitle(sequelPayload.title);
+      setSequelSourceText(sequelPayload.text);
+      setSequelSourceCategoryIds(sequelPayload.categoryIds || []);
+      setSequelStatus(`vervolg op: ${sequelPayload.title}`);
+    }
+
+    const referencePayload = referenceBlocks.length
+      ? {
+          title: referenceBlocks.map((project) => project.title).join(" + "),
+          text: referenceBlocks.map((project) => `# ${project.title}\n${project.rawText}`).join("\n\n---\n\n"),
+        }
+      : undefined;
+
+    const notes = [
+      sequelPayload ? `Vervolgbron: ${sequelPayload.title}.` : "",
+      referenceBlocks.length ? `Referenties: ${referenceBlocks.map((project) => project.title).join(", ")}.` : "",
+      !sequelPayload && !referenceBlocks.length ? "Alice vroeg bibliotheekcontext, maar er werd geen bruikbaar verhaal gevonden." : "",
+    ].filter(Boolean).join(" ");
+
+    return {
+      referencePayload,
+      sequelPayload,
+      notice: notes,
+    };
+  }
+
+  async function openExternalLibraryProject(id: string): Promise<ReferenceStoryProject | null> {
+    try {
+      const response = await openLibraryProject(apiBase, id);
+      if (!isBookProject(response.project)) return null;
+      return {
+        title: response.project.title || response.summary?.title || "Gekozen verhaal",
+        rawText: response.project.rawText || "",
+      };
+    } catch (error) {
+      console.debug("Alice-contextverhaal kon niet worden geopend", error);
+      return null;
     }
   }
 
@@ -865,6 +995,16 @@ export function App() {
     setPromptDraft("");
     setStoryPrompt("");
     setStoryPromptMeta(emptyPrompt);
+    setReferenceStoryIds([]);
+    setReferenceStoryProjects({});
+    setReferenceTitle("");
+    setReferenceText("");
+    setReferenceStatus("geen referentie");
+    setSequelSourceId("");
+    setSequelSourceTitle("");
+    setSequelSourceText("");
+    setSequelSourceCategoryIds([]);
+    setSequelStatus("geen vervolgbron");
     setAiProvider(provider);
     setStoryMode(mode);
     setStoryPages(pages);
@@ -876,6 +1016,8 @@ export function App() {
     setNotice("Alice wist de BookReader promptvelden...");
     await wait(120);
 
+    const storyContext = await resolveExternalStoryContext(command);
+
     const promptMeta = buildGuidedStoryPrompt(command.characters, command.plot, command.mainEvent);
     setPromptCharacters(promptMeta.characters);
     setPromptPlot(promptMeta.plot);
@@ -883,7 +1025,8 @@ export function App() {
     setPromptDraft(promptMeta.prompt);
     setStoryPrompt(promptMeta.prompt);
     setStoryPromptMeta(promptMeta);
-    setNotice(`Alice heeft BookReader ingevuld (${pages} pagina's, ${aiProviderLabel(provider)}).`);
+    const contextNote = storyContext.notice ? ` ${storyContext.notice}` : "";
+    setNotice(`Alice heeft BookReader ingevuld (${pages} pagina's, ${aiProviderLabel(provider)}).${contextNote}`);
 
     if (command.autoGenerate !== false) {
       await createStoryFromPromptOptions({
@@ -899,6 +1042,8 @@ export function App() {
         model: command.model || undefined,
         narrativePreset,
         sourceLabel: "Alice",
+        referencePayload: storyContext.referencePayload,
+        sequelPayload: storyContext.sequelPayload,
       });
     }
   }
@@ -2068,6 +2213,32 @@ export function App() {
     setSequelStatus("geen vervolgbron");
   }
 
+  async function makeComicFromStory() {
+    const storyText = (rawText || chapters.map((chapter) => chapter.text).join("\n\n")).trim();
+    if (!storyText) {
+      setNotice("Er is geen verhaal open om een stripverhaal van te maken.");
+      return;
+    }
+    setComicHandoffBusy(true);
+    try {
+      const response = await sendComicHandoff(apiBase, {
+        title: documentTitle || "Zonder titel",
+        story: storyText,
+        autoStart: true,
+      });
+      const overLimit = response.wordCount > response.wordLimit;
+      setNotice(
+        overLimit
+          ? `DreamweaverComfy is geopend, maar dit verhaal heeft ${response.wordCount.toLocaleString("nl-NL")} woorden en strips kunnen er maximaal ${response.wordLimit.toLocaleString("nl-NL")} aan. Kort het verhaal daar eerst in.`
+          : `DreamweaverComfy ${response.dreamweaverStarted ? "gestart en " : ""}geopend; het stripverhaal van "${documentTitle || "dit verhaal"}" wordt automatisch gemaakt.`,
+      );
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Stripverhaal kon niet worden gestart.");
+    } finally {
+      setComicHandoffBusy(false);
+    }
+  }
+
   async function openProjectFileEntry(entry: ProjectFileSummary) {
     setProjectBusy(true);
     try {
@@ -3178,6 +3349,16 @@ export function App() {
               {Math.max(1, Math.round(stats.totalWords / 155))} min
             </span>
           </div>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => void makeComicFromStory()}
+            disabled={comicHandoffBusy}
+            title="Open DreamweaverComfy en maak automatisch een stripverhaal van het verhaal dat openstaat"
+          >
+            {comicHandoffBusy ? <Loader2 size={16} /> : <LayoutGrid size={16} />}
+            <span>{comicHandoffBusy ? "Strip starten..." : "Maak stripverhaal"}</span>
+          </button>
         </header>
 
         {notice ? <div className="notice">{notice}</div> : null}
@@ -3261,6 +3442,47 @@ export function App() {
       )}
     </main>
   );
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return Array.from(new Set(values.map((value) => value.trim()).filter(Boolean)));
+}
+
+function chooseExternalLibraryStories(stories: LibraryProjectSummary[], query: string, limit: number): LibraryProjectSummary[] {
+  return [...stories]
+    .map((story, index) => ({ story, score: scoreExternalLibraryStory(story, query, index) }))
+    .sort((a, b) => b.score - a.score || safeTime(b.story.savedAt) - safeTime(a.story.savedAt))
+    .slice(0, limit)
+    .map((entry) => entry.story);
+}
+
+function scoreExternalLibraryStory(story: LibraryProjectSummary, query: string, index: number): number {
+  const tokens = tokenizeExternalStoryQuery(query);
+  const categoryText = story.categories.map((category) => category.name).join(" ");
+  const haystack = `${story.title} ${story.preview} ${categoryText}`.toLowerCase();
+  let score = Math.max(0, 100 - index);
+  for (const token of tokens) {
+    if (story.title.toLowerCase().includes(token)) score += 90;
+    if (haystack.includes(token)) score += 35;
+  }
+  if (!tokens.length) score += safeTime(story.savedAt) / 100000000000;
+  if (story.wordCount > 200) score += 8;
+  if (story.chapterCount > 1) score += 6;
+  return score;
+}
+
+function tokenizeExternalStoryQuery(query: string): string[] {
+  const stopWords = new Set([
+    "alice", "bookreader", "boekreader", "verhaal", "verhalen", "story", "stories", "maak", "schrijf", "verzin", "bedenk",
+    "nieuw", "nieuwe", "basis", "gebaseerd", "zonder", "aanwijzing", "aanwijzingen", "door", "heen", "met", "voor", "van",
+    "een", "het", "de", "en", "op", "uit", "oude", "bestaande", "referentie", "referenties", "vervolg", "plot",
+  ]);
+  return Array.from(new Set((query.toLowerCase().match(/[a-z0-9à-ÿ]{4,}/g) || []).filter((token) => !stopWords.has(token)))).slice(0, 18);
+}
+
+function safeTime(value: string): number {
+  const parsed = Date.parse(value || "");
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 function normalizeAiProvider(provider: AiProvider): "local" | "deepseek" | "grok" {
