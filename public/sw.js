@@ -1,5 +1,7 @@
 const CACHE_NAME = "bookreader-shell-v1";
-const SHELL_ASSETS = ["/", "/manifest.webmanifest"];
+const SCOPE_URL = self.registration.scope;
+const SCOPE_PATH = new URL(SCOPE_URL).pathname.replace(/\/?$/, "/");
+const SHELL_ASSETS = [SCOPE_URL, new URL("manifest.webmanifest", SCOPE_URL).href];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -21,7 +23,8 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const requestUrl = new URL(event.request.url);
-  if (requestUrl.pathname.startsWith("/api/") || event.request.method !== "GET") return;
+  const scopedApiPath = `${SCOPE_PATH}api/`;
+  if (requestUrl.pathname.startsWith("/api/") || requestUrl.pathname.startsWith(scopedApiPath) || event.request.method !== "GET") return;
 
   event.respondWith(
     fetch(event.request)
@@ -30,6 +33,6 @@ self.addEventListener("fetch", (event) => {
         caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
         return response;
       })
-      .catch(() => caches.match(event.request).then((cached) => cached || caches.match("/"))),
+      .catch(() => caches.match(event.request).then((cached) => cached || caches.match(SCOPE_URL))),
   );
 });
