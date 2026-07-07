@@ -109,6 +109,8 @@ BOOKREADER_XAI_API_IMAGE_MODEL=grok-imagine-image-quality
 
 BOOKREADER_COMFY_URL=http://127.0.0.1:8188
 BOOKREADER_COMFY_WORKFLOW=server/comfy/bookreader-workflow-api.json
+BOOKREADER_COMFY_MODELS_DIR=/home/pwintri2/ComfyUI/models
+BOOKREADER_FLUX_CHECKPOINT=flux1-schnell-fp8.safetensors
 BOOKREADER_PROJECT_SCAN_DIRS=/some/folder:/another/folder
 BOOKREADER_CORS_ORIGIN=*
 ```
@@ -291,6 +293,7 @@ De illustratiesectie werkt in twee lagen:
 Beeldmakers:
 
 - `ComfyUI lokaal`: gebruikt `BOOKREADER_COMFY_WORKFLOW`, injecteert prompts in `CLIPTextEncode` nodes en pollt ComfyUI `/history/{prompt_id}`;
+- `FLUX.1 lokaal`: gebruikt `checkpoints/flux1-schnell-fp8.safetensors` uit `BOOKREADER_COMFY_MODELS_DIR` met een 4-staps FLUX Schnell workflow voor hoofdstukillustraties, covers en portretten;
 - `Grok Imagine`: gebruikt `BOOKREADER_XAI_API_IMAGE_MODEL` en xAI `/v1/images/generations`.
 
 Gegenereerde beelden worden lokaal opgeslagen onder:

@@ -19,6 +19,9 @@ export type ApiHealth = {
   comfy?: {
     url: string;
     workflowConfigured: boolean;
+    fluxConfigured?: boolean;
+    fluxCheckpoint?: string;
+    fluxCheckpointPath?: string;
   };
   context?: {
     provider: string;
@@ -114,6 +117,12 @@ export type ModelCatalogResponse = {
     models: ModelOption[];
     error?: string;
   };
+  comfyImageApi: {
+    configured: boolean;
+    baseUrl: string;
+    models: ModelOption[];
+    error?: string;
+  };
   defaults: {
     local: {
       fastContext: string;
@@ -133,6 +142,9 @@ export type ModelCatalogResponse = {
       image: string;
     };
     modelslab: {
+      image: string;
+    };
+    comfy: {
       image: string;
     };
   };
@@ -369,7 +381,7 @@ export type IllustrationJob = {
   message?: string;
 };
 
-export type ImageProvider = "comfy" | "grok" | "modelslab";
+export type ImageProvider = "comfy" | "flux" | "grok" | "modelslab";
 
 export type IllustrationImage = {
   filename: string;
