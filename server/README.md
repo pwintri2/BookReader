@@ -144,7 +144,7 @@ De API geeft een eerlijke `503` terug wanneer Piper of stemmodellen ontbreken.
 
 ## Beeldgeneratie
 
-BookReader heeft twee beeldproviders.
+BookReader heeft meerdere beeldproviders.
 
 ComfyUI:
 
@@ -155,6 +155,17 @@ npm run api
 ```
 
 De bridge injecteert de prompt in `CLIPTextEncode` nodes, vult seedvelden, queue't via `/prompt`, pollt `/history/{prompt_id}` en proxyt `/view` beelden terug.
+
+FLUX lokaal:
+
+```bash
+BOOKREADER_COMFY_URL=http://127.0.0.1:8188 \
+BOOKREADER_COMFY_MODELS_DIR=/home/pwintri2/ComfyUI/models \
+BOOKREADER_FLUX_CHECKPOINT=flux1-schnell-fp8.safetensors \
+npm run api
+```
+
+De FLUX-provider gebruikt een ingebouwde `FLUX.1 Schnell FP8` workflow met `ModelSamplingFlux` en `EmptySD3LatentImage`; hier is geen `BOOKREADER_COMFY_WORKFLOW` JSON voor nodig.
 
 Grok Imagine:
 

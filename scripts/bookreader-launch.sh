@@ -62,7 +62,13 @@ try:
     conn.request("GET", "/api/health")
     response = conn.getresponse()
     health_payload = json.loads(response.read().decode("utf-8") or "{}")
-    film_ok = response.status == 200 and isinstance(health_payload.get("film"), dict)
+    comfy_payload = health_payload.get("comfy", {})
+    film_ok = (
+        response.status == 200
+        and isinstance(health_payload.get("film"), dict)
+        and isinstance(comfy_payload, dict)
+        and isinstance(comfy_payload.get("fluxConfigured"), bool)
+    )
     conn.close()
 
     conn = http.client.HTTPConnection(host, port, timeout=1.0)
@@ -76,6 +82,8 @@ try:
         and isinstance(models_payload.get("xaiApi", {}).get("models"), list)
         and isinstance(models_payload.get("xaiImageApi", {}).get("models"), list)
         and isinstance(models_payload.get("modelslabImageApi", {}).get("models"), list)
+        and isinstance(models_payload.get("comfyImageApi", {}).get("models"), list)
+        and isinstance(models_payload.get("defaults", {}).get("comfy", {}).get("image"), str)
     )
     conn.close()
 

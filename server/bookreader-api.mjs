@@ -25,6 +25,11 @@ const PIPER_MODEL = process.env.BOOKREADER_PIPER_MODEL || "";
 const MAX_TTS_CHARS = Number(process.env.BOOKREADER_TTS_MAX_CHARS || 24000);
 const COMFY_URL = normalizeBaseUrl(process.env.BOOKREADER_COMFY_URL || "http://127.0.0.1:8188");
 const COMFY_WORKFLOW = process.env.BOOKREADER_COMFY_WORKFLOW || join(PROJECT_ROOT, "server/comfy/bookreader-workflow-api.json");
+const COMFY_MODELS_DIR = resolve(process.env.BOOKREADER_COMFY_MODELS_DIR || join(homedir(), "ComfyUI/models"));
+const FLUX_SCHNELL_FP8_CHECKPOINT = normalizeFluxCheckpoint(process.env.BOOKREADER_FLUX_CHECKPOINT || "flux1-schnell-fp8.safetensors");
+const FLUX_SCHNELL_FP8_TITLE = "FLUX.1 Schnell FP8";
+const FLUX_SCHNELL_STEPS = clampNumber(Number(process.env.BOOKREADER_FLUX_STEPS || 4), 1, 20);
+const FLUX_IMAGE_PROMPT_MAX_CHARS = Number(process.env.BOOKREADER_FLUX_IMAGE_PROMPT_MAX_CHARS || 1800);
 const DREAMWEAVER_URL = normalizeBaseUrl(process.env.BOOKREADER_DREAMWEAVER_URL || "http://127.0.0.1:8791");
 const DREAMWEAVER_DIR = resolve(process.env.BOOKREADER_DREAMWEAVER_DIR || join(homedir(), "DreamweaverComfy"));
 const DREAMWEAVER_START_TIMEOUT_MS = Number(process.env.BOOKREADER_DREAMWEAVER_START_TIMEOUT_MS || 25000);
@@ -510,6 +515,9 @@ function healthPayload() {
     comfy: {
       url: COMFY_URL,
       workflowConfigured: Boolean(COMFY_WORKFLOW && existsSync(COMFY_WORKFLOW)),
+      fluxConfigured: fluxCheckpointAvailable(FLUX_SCHNELL_FP8_CHECKPOINT),
+      fluxCheckpoint: FLUX_SCHNELL_FP8_CHECKPOINT,
+      fluxCheckpointPath: fluxCheckpointPath(FLUX_SCHNELL_FP8_CHECKPOINT),
     },
     dreamweaver: {
       url: DREAMWEAVER_URL,
@@ -716,12 +724,13 @@ function normalizeExternalLibraryIntent(value) {
 }
 
 async function modelCatalogPayload() {
-  const [ollama, deepseekApi, xaiApi, xaiImageApi, modelslabImageApi] = await Promise.all([
+  const [ollama, deepseekApi, xaiApi, xaiImageApi, modelslabImageApi, comfyImageApi] = await Promise.all([
     ollamaModelCatalog(),
     deepSeekApiModelCatalog(),
     xaiApiModelCatalog(),
     xaiImageApiModelCatalog(),
     modelsLabImageApiModelCatalog(),
+    comfyImageApiModelCatalog(),
   ]);
   return {
     ok: true,
@@ -730,6 +739,7 @@ async function modelCatalogPayload() {
     xaiApi,
     xaiImageApi,
     modelslabImageApi,
+    comfyImageApi,
     defaults: {
       local: {
         fastContext: CONTEXT_MODEL,
@@ -750,6 +760,9 @@ async function modelCatalogPayload() {
       },
       modelslab: {
         image: MODELSLAB_IMAGE_MODEL,
+      },
+      comfy: {
+        image: FLUX_SCHNELL_FP8_CHECKPOINT,
       },
     },
   };
@@ -951,6 +964,22 @@ async function modelsLabImageApiModelCatalog() {
     configured: Boolean(MODELSLAB_API_KEY),
     baseUrl: MODELSLAB_API_BASE_URL,
     models,
+  };
+}
+
+async function comfyImageApiModelCatalog() {
+  const checkpointPath = fluxCheckpointPath(FLUX_SCHNELL_FP8_CHECKPOINT);
+  const configured = existsSync(checkpointPath);
+  return {
+    configured,
+    baseUrl: COMFY_URL,
+    models: normalizeModelOptions([
+      {
+        id: FLUX_SCHNELL_FP8_CHECKPOINT,
+        label: `${FLUX_SCHNELL_FP8_TITLE}${configured ? "" : " (checkpoint ontbreekt)"}`,
+      },
+    ]),
+    ...(configured ? {} : { error: `missing_checkpoint:${checkpointPath}` }),
   };
 }
 
@@ -2361,6 +2390,20 @@ async function handleIllustrationGenerate(req, res) {
     return;
   }
 
+  if (provider === "flux") {
+    await handleFluxImageGenerate({
+      res,
+      prompt,
+      negativePrompt,
+      seed,
+      kind,
+      label,
+      model: normalizeFluxCheckpoint(body.model || FLUX_SCHNELL_FP8_CHECKPOINT),
+      aspectRatio: selectImageAspectRatio(body.aspectRatio, kind),
+    });
+    return;
+  }
+
   if (!COMFY_WORKFLOW || !existsSync(COMFY_WORKFLOW)) {
     await sendJson(res, 503, {
       ok: false,
@@ -2374,19 +2417,11 @@ async function handleIllustrationGenerate(req, res) {
 
   const workflow = JSON.parse(readFileSync(COMFY_WORKFLOW, "utf8"));
   const injected = injectComfyWorkflow(workflow, prompt, negativePrompt, seed);
-  const response = await fetch(`${COMFY_URL}/prompt`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ prompt: injected.workflow, client_id: `bookreader-${randomUUID()}` }),
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    await sendJson(res, response.status, { ok: false, error: "comfy_prompt_failed", details: payload });
-    return;
-  }
+  const payload = await queueComfyPrompt(injected.workflow, "bookreader-workflow");
 
   await sendJson(res, 200, {
     ok: true,
+    provider: "comfy",
     promptId: payload.prompt_id,
     prompt,
     negativePrompt,
@@ -2398,6 +2433,7 @@ async function handleIllustrationGenerate(req, res) {
 
 function normalizeImageProvider(value) {
   const provider = String(value || "").trim().toLowerCase();
+  if (provider === "flux" || provider === "flux-schnell" || provider === "comfy-flux" || provider === "flux1_schnell_fp8") return "flux";
   if (provider === "grok" || provider === "xai" || provider === "xai-image") return "grok";
   if (provider === "modelslab" || provider === "modelslab-image" || provider === "stablediffusionapi") return "modelslab";
   return "comfy";
@@ -2491,6 +2527,44 @@ async function handleXaiImageGenerate({ res, prompt, negativePrompt, kind, label
       model,
     });
   }
+}
+
+async function handleFluxImageGenerate({ res, prompt, negativePrompt, seed, kind, label, model, aspectRatio }) {
+  const checkpoint = normalizeFluxCheckpoint(model || FLUX_SCHNELL_FP8_CHECKPOINT);
+  const checkpointPath = fluxCheckpointPath(checkpoint);
+  if (!existsSync(checkpointPath)) {
+    await sendJson(res, 503, {
+      ok: false,
+      provider: "flux",
+      error: "flux_checkpoint_missing",
+      message: `${FLUX_SCHNELL_FP8_TITLE} ontbreekt in ComfyUI: ${checkpointPath}`,
+      model: checkpoint,
+      prompt,
+      negativePrompt,
+    });
+    return;
+  }
+
+  const workflow = buildFluxSchnellWorkflow({
+    prompt,
+    negativePrompt,
+    seed,
+    kind,
+    label,
+    checkpoint,
+    aspectRatio,
+  });
+  const payload = await queueComfyPrompt(workflow, "bookreader-flux");
+  await sendJson(res, 200, {
+    ok: true,
+    provider: "flux",
+    model: checkpoint,
+    promptId: payload.prompt_id,
+    prompt,
+    negativePrompt,
+    seed,
+    status: "queued",
+  });
 }
 
 function buildXaiImagePrompt({ prompt, negativePrompt, kind }) {
@@ -4838,6 +4912,123 @@ function normalizeNameKey(name) {
 
 function slug(value) {
   return String(value || "character").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "character";
+}
+
+function normalizeFluxCheckpoint(value) {
+  const fallback = "flux1-schnell-fp8.safetensors";
+  const raw = String(value || fallback)
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^checkpoints\//, "");
+  if (!raw || raw.startsWith("/") || raw.includes("..") || !/^[A-Za-z0-9._/@+-]+$/.test(raw)) return fallback;
+  return raw;
+}
+
+function fluxCheckpointPath(checkpoint) {
+  return resolve(COMFY_MODELS_DIR, "checkpoints", normalizeFluxCheckpoint(checkpoint));
+}
+
+function fluxCheckpointAvailable(checkpoint) {
+  return existsSync(fluxCheckpointPath(checkpoint));
+}
+
+function fluxDimensions(aspectRatio, kind) {
+  const ratio = String(aspectRatio || "").trim();
+  const sizes = {
+    "1:1": [1024, 1024],
+    "16:9": [1216, 688],
+    "9:16": [688, 1216],
+    "4:3": [1024, 768],
+    "3:4": [768, 1024],
+    "3:2": [1152, 768],
+    "2:3": [768, 1152],
+    "2:1": [1216, 608],
+    "1:2": [608, 1216],
+  };
+  const fallback = kind === "cover" ? "2:3" : kind === "portrait" ? "3:4" : "4:3";
+  const [width, height] = sizes[ratio] || sizes[fallback];
+  return {
+    width: width - (width % 16),
+    height: height - (height % 16),
+  };
+}
+
+function fluxFilenamePrefix(kind, label) {
+  const stamp = new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14);
+  const safeKind = slug(kind || "image");
+  const safeLabel = slug(label || "bookreader").slice(0, 50);
+  return `BookReader_FLUX/${stamp}_${safeKind}_${safeLabel}`;
+}
+
+function buildFluxSchnellWorkflow({ prompt, negativePrompt, seed, kind, label, checkpoint, aspectRatio }) {
+  const { width, height } = fluxDimensions(aspectRatio, kind);
+  const cleanPrompt = truncate(prompt, FLUX_IMAGE_PROMPT_MAX_CHARS);
+  const cleanNegative = truncate(negativePrompt, 600);
+  const fluxPrompt = cleanNegative
+    ? truncate(`${cleanPrompt}. Strict visual exclusions: ${cleanNegative}.`, FLUX_IMAGE_PROMPT_MAX_CHARS)
+    : cleanPrompt;
+  const safeSeed = clampNumber(Number(seed), 0, Number.MAX_SAFE_INTEGER);
+  return {
+    "1": {
+      class_type: "CheckpointLoaderSimple",
+      inputs: { ckpt_name: normalizeFluxCheckpoint(checkpoint) },
+    },
+    "2": {
+      class_type: "ModelSamplingFlux",
+      inputs: { model: ["1", 0], max_shift: 1.15, base_shift: 0.5, width, height },
+    },
+    "3": {
+      class_type: "CLIPTextEncode",
+      inputs: { clip: ["1", 1], text: fluxPrompt },
+    },
+    "4": {
+      class_type: "ConditioningZeroOut",
+      inputs: { conditioning: ["3", 0] },
+    },
+    "5": {
+      class_type: "EmptySD3LatentImage",
+      inputs: { width, height, batch_size: 1 },
+    },
+    "6": {
+      class_type: "KSampler",
+      inputs: {
+        model: ["2", 0],
+        positive: ["3", 0],
+        negative: ["4", 0],
+        latent_image: ["5", 0],
+        seed: safeSeed,
+        steps: FLUX_SCHNELL_STEPS,
+        cfg: 1,
+        sampler_name: "euler",
+        scheduler: "simple",
+        denoise: 1,
+      },
+    },
+    "7": {
+      class_type: "VAEDecode",
+      inputs: { samples: ["6", 0], vae: ["1", 2] },
+    },
+    "8": {
+      class_type: "SaveImage",
+      inputs: { images: ["7", 0], filename_prefix: fluxFilenamePrefix(kind, label) },
+    },
+  };
+}
+
+async function queueComfyPrompt(workflow, clientPrefix) {
+  const response = await fetch(`${COMFY_URL}/prompt`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt: workflow, client_id: `${clientPrefix}-${randomUUID()}` }),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(`ComfyUI prompt faalde (${response.status}): ${JSON.stringify(payload).slice(0, 1200)}`);
+  }
+  if (payload?.node_errors && Object.keys(payload.node_errors).length) {
+    throw new Error(`ComfyUI workflow bevat node errors: ${JSON.stringify(payload.node_errors).slice(0, 1200)}`);
+  }
+  return payload;
 }
 
 function injectComfyWorkflow(workflow, prompt, negativePrompt, seed) {

@@ -273,6 +273,7 @@ export function App() {
   const [selectedApiModel, setSelectedApiModel] = useState("");
   const [selectedGrokModel, setSelectedGrokModel] = useState("");
   const [imageProvider, setImageProvider] = useState<ImageProvider>("comfy");
+  const [selectedFluxImageModel, setSelectedFluxImageModel] = useState("");
   const [selectedGrokImageModel, setSelectedGrokImageModel] = useState("");
   const [selectedModelsLabImageModel, setSelectedModelsLabImageModel] = useState("");
   const [deepSeekApiKeyInput, setDeepSeekApiKeyInput] = useState("");
@@ -418,6 +419,10 @@ export function App() {
   const grokImageModelOptions = useMemo(
     () => withSelectedModel(modelCatalog?.xaiImageApi.models || [], selectedGrokImageModel),
     [modelCatalog?.xaiImageApi.models, selectedGrokImageModel],
+  );
+  const fluxImageModelOptions = useMemo(
+    () => withSelectedModel(modelCatalog?.comfyImageApi.models || [], selectedFluxImageModel),
+    [modelCatalog?.comfyImageApi.models, selectedFluxImageModel],
   );
   const modelsLabImageModelOptions = useMemo(
     () => withSelectedModel(modelCatalog?.modelslabImageApi.models || [], selectedModelsLabImageModel),
@@ -1426,7 +1431,11 @@ export function App() {
         setServerVoiceId(health.tts.voices[0].id);
       }
       const ttsLabel = health.tts?.configured ? "TTS aan" : "TTS uit";
-      const comfyLabel = health.comfy?.workflowConfigured ? "Comfy workflow aan" : "Comfy workflow uit";
+      const comfyParts = [
+        health.comfy?.workflowConfigured ? "Comfy workflow aan" : "Comfy workflow uit",
+        health.comfy?.fluxConfigured ? "FLUX aan" : "FLUX uit",
+      ];
+      const comfyLabel = comfyParts.join(" / ");
       const deepseekLabel = health.deepseekApi?.configured ? "DeepSeek API aan" : "DeepSeek key ontbreekt";
       const grokLabel = health.xaiApi?.configured ? "Grok API aan" : "Grok key ontbreekt";
       const modelsLabLabel = health.modelslabApi?.configured ? "ModelsLab aan" : "ModelsLab key ontbreekt";
@@ -1445,6 +1454,13 @@ export function App() {
     setModelCatalogBusy(true);
     try {
       const catalog = await getModelCatalog(apiBase);
+      const comfyImageCatalog = catalog.comfyImageApi || {
+        configured: false,
+        baseUrl: "",
+        models: [],
+        error: "BookReader API mist FLUX modelcatalogus; herstart de launcher.",
+      };
+      const comfyDefaults = catalog.defaults.comfy || { image: "" };
       setModelCatalog(catalog);
       setSelectedLocalModel((current) =>
         chooseCatalogModel(current, catalog.ollama.models, [
@@ -1456,17 +1472,20 @@ export function App() {
       );
       setSelectedApiModel((current) => chooseCatalogModel(current, catalog.deepseekApi.models, [catalog.defaults.api.story, catalog.defaults.api.context]));
       setSelectedGrokModel((current) => chooseCatalogModel(current, catalog.xaiApi.models, [catalog.defaults.xai.film, catalog.defaults.xai.story, catalog.defaults.xai.context]));
+      setSelectedFluxImageModel((current) => chooseCatalogModel(current, comfyImageCatalog.models, [comfyDefaults.image]));
       setSelectedGrokImageModel((current) => chooseCatalogModel(current, catalog.xaiImageApi.models, [catalog.defaults.xai.image]));
       setSelectedModelsLabImageModel((current) => chooseCatalogModel(current, catalog.modelslabImageApi.models, [catalog.defaults.modelslab.image]));
       const ollamaLabel = catalog.ollama.models.length ? `${catalog.ollama.models.length} Ollama` : "geen Ollama";
       const deepseekLabel = catalog.deepseekApi.models.length ? `${catalog.deepseekApi.models.length} DeepSeek API` : "geen DeepSeek API";
       const grokLabel = catalog.xaiApi.models.length ? `${catalog.xaiApi.models.length} Grok API` : "geen Grok API";
+      const fluxImageLabel = comfyImageCatalog.models.length ? `${comfyImageCatalog.models.length} FLUX lokaal` : "geen FLUX lokaal";
       const grokImageLabel = catalog.xaiImageApi.models.length ? `${catalog.xaiImageApi.models.length} Grok beeld` : "geen Grok beeld";
       const modelsLabImageLabel = catalog.modelslabImageApi.models.length ? `${catalog.modelslabImageApi.models.length} ModelsLab beeld` : "geen ModelsLab beeld";
       const warning = [
         catalog.ollama.error ? "Ollama lijst niet live" : "",
         catalog.deepseekApi.error ? "DeepSeek lijst fallback" : "",
         catalog.xaiApi.error ? "Grok lijst fallback" : "",
+        comfyImageCatalog.error ? "FLUX checkpoint ontbreekt" : "",
         catalog.xaiImageApi.error ? "Grok beeldlijst fallback" : "",
         catalog.modelslabImageApi.error ? "ModelsLab beeldlijst fallback" : "",
       ]
@@ -1474,8 +1493,8 @@ export function App() {
         .join(", ");
       setModelCatalogStatus(
         warning
-          ? `${ollamaLabel}, ${deepseekLabel}, ${grokLabel}, ${grokImageLabel}, ${modelsLabImageLabel} (${warning})`
-          : `${ollamaLabel}, ${deepseekLabel}, ${grokLabel}, ${grokImageLabel}, ${modelsLabImageLabel}`,
+          ? `${ollamaLabel}, ${deepseekLabel}, ${grokLabel}, ${fluxImageLabel}, ${grokImageLabel}, ${modelsLabImageLabel} (${warning})`
+          : `${ollamaLabel}, ${deepseekLabel}, ${grokLabel}, ${fluxImageLabel}, ${grokImageLabel}, ${modelsLabImageLabel}`,
       );
       if (showNotice) setNotice("Modellenlijst bijgewerkt.");
     } catch (error) {
@@ -1637,8 +1656,9 @@ export function App() {
   }
 
   function selectedImageModel(): string | undefined {
-    if (imageProvider === "grok") return selectedGrokImageModel || modelCatalog?.defaults.xai.image;
-    if (imageProvider === "modelslab") return selectedModelsLabImageModel || modelCatalog?.defaults.modelslab.image;
+    if (imageProvider === "flux") return selectedFluxImageModel || modelCatalog?.defaults.comfy?.image;
+    if (imageProvider === "grok") return selectedGrokImageModel || modelCatalog?.defaults.xai?.image;
+    if (imageProvider === "modelslab") return selectedModelsLabImageModel || modelCatalog?.defaults.modelslab?.image;
     return undefined;
   }
 
@@ -2397,11 +2417,32 @@ export function App() {
                   <span>Beeldmaker</span>
                   <select value={imageProvider} onChange={(event) => setImageProvider(event.target.value as ImageProvider)}>
                     <option value="comfy">ComfyUI lokaal</option>
+                    <option value="flux">FLUX.1 lokaal</option>
                     <option value="grok">Grok Imagine</option>
                     <option value="modelslab">ModelsLab</option>
                   </select>
                 </label>
               </div>
+              {imageProvider === "flux" ? (
+                <label className="field">
+                  <span>FLUX model</span>
+                  <select
+                    value={selectedFluxImageModel}
+                    onChange={(event) => setSelectedFluxImageModel(event.target.value)}
+                    disabled={!fluxImageModelOptions.length && !selectedFluxImageModel}
+                  >
+                    {fluxImageModelOptions.length ? (
+                      fluxImageModelOptions.map((model) => (
+                        <option value={model.id} key={model.id}>
+                          {model.label}
+                        </option>
+                      ))
+                    ) : (
+                      <option value="">Geen FLUX model gevonden</option>
+                    )}
+                  </select>
+                </label>
+              ) : null}
               {imageProvider === "grok" ? (
                 <label className="field">
                   <span>Grok beeldmodel</span>
@@ -2457,6 +2498,10 @@ export function App() {
                     ? apiHealth?.xaiApi?.configured
                       ? "Grok key opgeslagen"
                       : "Grok key ontbreekt"
+                    : imageProvider === "flux"
+                      ? apiHealth?.comfy?.fluxConfigured
+                        ? "FLUX lokaal klaar"
+                        : "FLUX checkpoint ontbreekt"
                     : imageProvider === "modelslab"
                       ? apiHealth?.modelslabApi?.configured
                         ? "ModelsLab key opgeslagen"
@@ -3186,10 +3231,31 @@ export function App() {
               <span>Beeldmaker</span>
               <select value={imageProvider} onChange={(event) => setImageProvider(event.target.value as ImageProvider)}>
                 <option value="comfy">ComfyUI lokaal</option>
+                <option value="flux">FLUX.1 lokaal</option>
                 <option value="grok">Grok Imagine</option>
                 <option value="modelslab">ModelsLab</option>
               </select>
             </label>
+            {imageProvider === "flux" ? (
+              <label className="field compact-field model-field">
+                <span>FLUX model</span>
+                <select
+                  value={selectedFluxImageModel}
+                  onChange={(event) => setSelectedFluxImageModel(event.target.value)}
+                  disabled={!fluxImageModelOptions.length && !selectedFluxImageModel}
+                >
+                  {fluxImageModelOptions.length ? (
+                    fluxImageModelOptions.map((model) => (
+                      <option value={model.id} key={model.id}>
+                        {model.label}
+                      </option>
+                    ))
+                  ) : (
+                    <option value="">Geen FLUX model gevonden</option>
+                  )}
+                </select>
+              </label>
+            ) : null}
             {imageProvider === "grok" ? (
               <label className="field compact-field model-field">
                 <span>Grok beeldmodel</span>
@@ -3513,6 +3579,7 @@ function responseProviderLabel(provider: string): string {
 }
 
 function imageProviderLabel(provider: ImageProvider): string {
+  if (provider === "flux") return "FLUX.1 lokaal";
   if (provider === "grok") return "Grok Imagine";
   if (provider === "modelslab") return "ModelsLab";
   return "ComfyUI";
